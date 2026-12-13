@@ -81,5 +81,28 @@ SerialBT.client=false;loop();assert(countdownActive && dutyCycle==0 && display.l
  // 心跳计时同样允许 millis 回绕。
  testTime=0xfffffff0u;send("PING:99\n");testTime=20;loop();
  assert(SerialBT.begins==begins && dutyCycle==0);
+ // 睡眠报文不能替代温度；新鲜温度到位后渐降至低速档。
+ send("MODE:SLEEP\n");
+ assert(SerialBT.lastReply=="FAN:WAIT:0");
+ send("CPU70\nGPU60\nMODE:SLEEP\n");
+ assert(dutyCycle==startupDutyPercent && strcmp(fanMode,"SLEEP")==0);
+ for(int i=0;i<95;++i) {
+   testTime+=100;
+   if(i%20==0) send("CPU70\nGPU60\nMODE:SLEEP\n");
+   else loop();
+ }
+ assert(dutyCycle==sleepDutyPercent);
+ send("CPU80\nMODE:SLEEP\n");
+ assert(dutyCycle==100 && SerialBT.lastReply=="FAN:PROTECT:100");
+ send("CPU70\nMODE:AUTO\n");
+ assert(strcmp(fanMode,"AUTO")==0 && !sleepRequested);
+ send("MODE:SLEEP\n");
+ testTime=lastModeTime+modeTimeoutMs;loop();
+ assert(!sleepRequested && strcmp(fanMode,"AUTO")==0);
+ // 夜间缺失任一路测温时回到温控，快速重连不继承睡眠指令。
+ testTime=gpuTime+dataTimeoutMs;send("CPU70\nMODE:SLEEP\n");
+ assert(!gpuValid && strcmp(fanMode,"PROTECT")==0);
+ bluetoothEvent(ESP_SPP_CLOSE_EVT,nullptr);loop();
+ assert(!sleepRequested && dutyCycle==0);
  std::cout<<"PASS: startup, parsing, reconnect, sleep, rollover, expiry, one-shot recovery, OLED failure\n";
 }
