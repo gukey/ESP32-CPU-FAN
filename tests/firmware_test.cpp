@@ -93,16 +93,33 @@ SerialBT.client=false;loop();assert(countdownActive && dutyCycle==0 && display.l
  }
  assert(dutyCycle==sleepDutyPercent);
  send("CPU80\nMODE:SLEEP\n");
+ assert(strcmp(fanMode,"SLEEP")==0);
+ send("CPU80.1\nMODE:SLEEP\n");
  assert(dutyCycle==100 && SerialBT.lastReply=="FAN:PROTECT:100");
+ send("CPU77\nGPU76\nMODE:SLEEP\n");
+ assert(thermalOverride && strcmp(fanMode,"PROTECT")==0);
+ send("CPU74\nGPU75\nMODE:SLEEP\n");
+ assert(thermalOverride && strcmp(fanMode,"PROTECT")==0);
+ send("GPU74.9\nMODE:SLEEP\n");
+ assert(!thermalOverride && strcmp(fanMode,"SLEEP")==0);
+ // 固定低速档不受高温触发，切回正常档时热保护立即生效。
+ send("CPU98\nGPU86\nMODE:QUIET\n");
+ for(int i=0;i<300;++i) {
+   testTime+=100;
+   if(i%20==0) send("CPU98\nGPU86\nMODE:QUIET\n");
+   else loop();
+ }
+ assert(dutyCycle==sleepDutyPercent && strcmp(fanMode,"SLEEP")==0);
+ send("MODE:AUTO\n");assert(dutyCycle==100);
  send("CPU70\nMODE:AUTO\n");
- assert(strcmp(fanMode,"AUTO")==0 && !sleepRequested);
+ assert(strcmp(fanMode,"AUTO")==0 && fanPolicy==FanPolicy::Normal);
  send("MODE:SLEEP\n");
  testTime=lastModeTime+modeTimeoutMs;loop();
- assert(!sleepRequested && strcmp(fanMode,"AUTO")==0);
+ assert(fanPolicy==FanPolicy::Normal && strcmp(fanMode,"AUTO")==0);
  // 夜间缺失任一路测温时回到温控，快速重连不继承睡眠指令。
  testTime=gpuTime+dataTimeoutMs;send("CPU70\nMODE:SLEEP\n");
  assert(!gpuValid && strcmp(fanMode,"PROTECT")==0);
  bluetoothEvent(ESP_SPP_CLOSE_EVT,nullptr);loop();
- assert(!sleepRequested && dutyCycle==0);
+ assert(fanPolicy==FanPolicy::Normal && dutyCycle==0);
  std::cout<<"PASS: startup, parsing, reconnect, sleep, rollover, expiry, one-shot recovery, OLED failure\n";
 }

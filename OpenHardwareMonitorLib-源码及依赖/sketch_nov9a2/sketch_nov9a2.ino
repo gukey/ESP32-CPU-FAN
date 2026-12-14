@@ -9,6 +9,9 @@
 #include <atomic>
 #include <math.h>
 #include <stdio.h>
+#ifdef FAN_WAKE_TEST
+#include "WakeKeyboardTest.h"
+#endif
 
 // 无按键硬件：仅使用 Quiet 温控。保持原先 15 kHz PWM 默认值。
 const int fanPin = 5;
@@ -23,7 +26,9 @@ const int startupDutyPercent = 30; // 试用值，需按实际风扇最低启动
 const uint32_t startupHoldMs = 1000;
 const int sleepDutyPercent = 16; // 低速档，须用实际风扇确认可持续转动。
 const uint32_t modeTimeoutMs = 5000;
-bool sleepRequested = false;
+enum class FanPolicy { Normal, Scheduled, Quiet };
+FanPolicy fanPolicy = FanPolicy::Normal;
+bool thermalOverride = false;
 bool reportFan = false;
 const char *fanMode = "WAIT";
 uint32_t lastModeTime = 0;
@@ -120,7 +125,10 @@ float quietDuty(float temperature) {
 
 void updateFan(uint32_t now) {
   fanMode = "WAIT";
-  if(sleepRequested && uint32_t(now - lastModeTime) >= modeTimeoutMs) sleepRequested = false;
+  if(fanPolicy != FanPolicy::Normal && uint32_t(now - lastModeTime) >= modeTimeoutMs) {
+    fanPolicy = FanPolicy::Normal;
+    thermalOverride = false;
+  }
   if(!connected || !dataValid || disconnectedEvent.load() || !SerialBT.hasClient()) {
     writeFanDuty(0);
     rampDuty = 0;
@@ -135,11 +143,16 @@ void updateFan(uint32_t now) {
   }
   float temperature = cpuValid ? cpuValue : gpuValue;
   if(gpuValid && gpuValue > temperature) temperature = gpuValue;
-  // 睡眠模式需要两路新鲜测温；任一路缺失时回到现有温控曲线。
-  bool quietSleep = sleepRequested && cpuValid && gpuValid && temperature < 80;
-  fanMode = quietSleep ? "SLEEP" : sleepRequested ? "PROTECT" : "AUTO";
-  // 高温和断联绕过渐变；启动脉冲仅在有效通信时执行。
-  if(temperature >= 80) {
+  bool bothValid = cpuValid && gpuValid;
+  if(fanPolicy == FanPolicy::Scheduled) {
+    if(temperature > 80) thermalOverride = true;
+    else if(bothValid && temperature < 75) thermalOverride = false;
+  }
+  bool quietSleep = fanPolicy == FanPolicy::Quiet ||
+                    (fanPolicy == FanPolicy::Scheduled && bothValid && !thermalOverride);
+  fanMode = quietSleep ? "SLEEP" : fanPolicy == FanPolicy::Scheduled ? "PROTECT" : "AUTO";
+  // 实时温控保留高温直升全速。固定低速档只遵循其定时请求。
+  if(!quietSleep && temperature >= 80) {
     rampDuty = 100;
     lastRampTime = now;
     writeFanDuty(100);
@@ -182,8 +195,15 @@ void parseLine() {
     SerialBT.println(response);
     return;
   }
-  if(SerialBT.hasClient() && (strcmp(receiveBuffer, "MODE:SLEEP") == 0 || strcmp(receiveBuffer, "MODE:AUTO") == 0)) {
-    sleepRequested = strcmp(receiveBuffer, "MODE:SLEEP") == 0;
+  if(SerialBT.hasClient() && strncmp(receiveBuffer, "MODE:", 5) == 0) {
+    const char *mode = receiveBuffer + 5;
+    FanPolicy requested;
+    if(strcmp(mode, "AUTO") == 0) requested = FanPolicy::Normal;
+    else if(strcmp(mode, "SLEEP") == 0) requested = FanPolicy::Scheduled;
+    else if(strcmp(mode, "QUIET") == 0) requested = FanPolicy::Quiet;
+    else return;
+    if(fanPolicy != requested) thermalOverride = false;
+    fanPolicy = requested;
     lastModeTime = millis();
     reportFan = true;
     return;
@@ -240,9 +260,13 @@ void recoverBluetooth(uint32_t now) {
   connected = false;
   receiveLength = 0;
   discardLine = false;
+#ifdef FAN_WAKE_TEST
+  SerialBT.disconnect();
+#else
   SerialBT.end();
   delay(300);
   if(!SerialBT.begin("esp32散热器")) Serial.println("Bluetooth recovery failed; waiting.");
+#endif
 }
 
 void drawTemperatureColumn(const char *label, float value, bool valid, int x) {
@@ -300,7 +324,7 @@ void setup() {
   pinMode(fanPin, OUTPUT);
   digitalWrite(fanPin, LOW);
   Serial.begin(115200);
-  Serial.println("ESP32 FAN LINK 1.2; data=Bluetooth; heartbeat=PING/PONG; mode=AUTO/SLEEP");
+  Serial.println("ESP32 FAN LINK 1.3; data=Bluetooth; heartbeat=PING/PONG; mode=AUTO/SLEEP/QUIET");
   // 仅读取旧 EEPROM 保存的 PWM 频率，不再写入按键/曲线配置。
   if(EEPROM.begin(8)) {
     if(EEPROM.read(6) == 201) {
@@ -328,6 +352,9 @@ void setup() {
   if(!watchdogReady) Serial.println("Watchdog initialization failed");
   SerialBT.register_callback(bluetoothEvent);
   if(!SerialBT.begin("esp32散热器")) Serial.println("Bluetooth initialization failed");
+#ifdef FAN_WAKE_TEST
+  WakeKeyboard::begin();
+#endif
   Wire.begin();
   Wire.setTimeOut(50);
   Wire.beginTransmission(0x3C);
@@ -345,7 +372,8 @@ void loop() {
   // hasClient() 不等待连接。断开事件即使发生于快速重连期间也清除旧温度。
   bool client = SerialBT.hasClient();
   if(disconnectedEvent.exchange(false) || (connected && !client)) {
-    sleepRequested = false;
+    fanPolicy = FanPolicy::Normal;
+    thermalOverride = false;
     reportFan = false;
     stopFan();
     recoveryArmed = false;
@@ -365,6 +393,9 @@ void loop() {
   }
   recoverBluetooth(millis());
   updateDisplay(millis());
+#ifdef FAN_WAKE_TEST
+  WakeKeyboard::poll(millis());
+#endif
   // 只在主循环完成后喂狗，同时让出 CPU 给蓝牙及空闲任务。
   delay(1);
   if(watchdogReady) esp_task_wdt_reset();
